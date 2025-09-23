@@ -220,34 +220,50 @@ app.post("/api/auth/logout", authMiddleware, async (req, res) => {
 
 app.get("/api/users/me/friends", authMiddleware, async (req, res) => {
   try {
+    // Fetch user with friends populated
     const user = await User.findById(req.user.id).populate(
       "friends",
       "username avatar bio isOnline status createdAt"
     );
 
-    // also get chats with each friend
+    const userObjectId = new mongoose.Types.ObjectId(req.user.id);
+
+    // Fetch chats where user is a participant
     const chats = await Chat.find({
-      participants: { $in: [req.user.id] },
+      participants: { $in: [userObjectId] },
     })
       .populate("participants", "username avatar isOnline bio")
-      .select("participants messages isGroup name");
+      .select("participants messages isGroup name")
+      .lean();
 
-    // format friends data
+    // Map friends data
     const friendsData = user.friends.map((f) => ({
       _id: f._id,
       username: f.username,
       avatar: f.avatar,
       bio: f.bio,
       isOnline: f.isOnline,
-      status: f.status, // current status text + expiresAt
-      memberSince: f.createdAt, // date when user joined
+      status: f.status,
+      memberSince: f.createdAt,
+    }));
+
+    // For chats, include only last 100 messages
+    const formattedChats = chats.map((c) => ({
+      _id: c._id,
+      name: c.name,
+      isGroup: c.isGroup,
+      participants: c.participants,
+      messages: c.messages
+        .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt))
+        .slice(-100),
     }));
 
     res.json({
       friends: friendsData,
-      chats,
+      chats: formattedChats,
     });
   } catch (err) {
+    console.error(err);
     res.status(500).json({ message: "Server error", error: err.message });
   }
 });
@@ -462,19 +478,84 @@ app.post("/api/notifications/mark-read", authMiddleware, async (req, res) => {
 // --- CHAT ROUTES ---
 // 1-to-1 chat
 app.post("/api/chats/:friendId", authMiddleware, async (req, res) => {
-  const { friendId } = req.params;
-  let chat = await Chat.findOne({
-    participants: { $all: [req.user.id, friendId] },
-  });
-  if (!chat) {
+  try {
+    const { friendId } = req.params;
+    const limit = 150; // set your desired message limit
+
+    // Find existing chat
+    let chat = await Chat.findOne({
+      participants: { $all: [req.user.id, friendId] },
+    });
+
+    if (chat) {
+      const lastMessages = chat.messages
+        .sort((a, b) => a.createdAt - b.createdAt) // oldest first
+        .slice(-limit);
+
+      // Send existing chat
+      return res.json({
+        message: "Chat room already exists",
+        chatId: chat._id,
+        participants: chat.participants,
+        messages: lastMessages,
+      });
+    }
+
+    // Create new chat if not exists
     chat = new Chat({
       participants: [req.user.id, friendId],
       isGroup: false,
       messages: [],
     });
     await chat.save();
+
+    // Respond with the newly created chat
+    res.json({
+      message: "Chat room created",
+      chatId: chat._id,
+      participants: chat.participants,
+      messages: [],
+    });
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ message: "Server error" });
   }
-  res.json(chat);
+});
+
+// Optimized /api/chats/:chatId/messages with pagination
+app.get("/api/chats/:chatId/messages", authMiddleware, async (req, res) => {
+  try {
+    const { chatId } = req.params;
+    const page = parseInt(req.query.page) || 1; // page number
+    const limit = parseInt(req.query.limit) || 100; // messages per page
+
+    // Calculate slice indices for MongoDB
+    const skip = (page - 1) * limit;
+
+    // Fetch only the requested messages from MongoDB
+    const chat = await Chat.findById(chatId)
+      .select({
+        participants: 1,
+        messages: { $slice: [-skip - limit, limit] }, // get last N messages for page
+      })
+      .populate("messages.sender", "username avatar");
+
+    if (!chat) return res.status(404).json({ message: "Chat not found" });
+
+    // messages are returned oldest → newest
+    const messages = chat.messages.sort((a, b) => a.createdAt - b.createdAt);
+
+    res.json({
+      chatId: chat._id,
+      participants: chat.participants,
+      messages,
+      page,
+      limit,
+      hasMore: chat.messages.length === limit, // if we got a full page, there might be more
+    });
+  } catch (err) {
+    res.status(500).json({ message: "Server error", error: err.message });
+  }
 });
 
 // Group chat creation
@@ -585,6 +666,48 @@ const io = new Server(server, { cors: { origin: "*" } });
 
 io.on("connection", (socket) => {
   console.log("User connected:", socket.id);
+
+  // Inside io.on("connection", (socket) => { ... })
+  socket.on("send_message", async (data) => {
+    try {
+      const { chatId, text, type, senderId } = data;
+
+      // 1. Find chat
+      const chat = await Chat.findById(chatId).populate("participants", "_id");
+      if (!chat) {
+        socket.emit("error", { message: "Chat not found" });
+        return;
+      }
+
+      // 2. Save message to DB
+      const message = { sender: senderId, text, type: type || "text" };
+      chat.messages.push(message);
+      const savedChat = await chat.save();
+      const savedMessage = savedChat.messages.slice(-1)[0]; // get DB saved message with _id & createdAt
+
+      // 3. Emit to all users in chat room (sender will also see immediately)
+      io.to(chatId).emit("new_message", {
+        chatId,
+        ...savedMessage.toObject(),
+        senderSelf: senderId, // frontend can check if this message is from the sender
+      });
+
+      // 4. Emit personal notifications to participants except sender
+      chat.participants.forEach((participant) => {
+        if (participant._id.toString() !== senderId) {
+          io.to(participant._id.toString()).emit("new_message_notification", {
+            chatId,
+            from: senderId,
+            text: savedMessage.text,
+            type: savedMessage.type,
+          });
+        }
+      });
+    } catch (err) {
+      console.error("Error sending message:", err);
+      socket.emit("error", { message: "Failed to send message" });
+    }
+  });
 
   // Keep track of which user is using this socket
   socket.on("join_user_room", async (userId) => {
