@@ -55,7 +55,20 @@ const chatSchema = new mongoose.Schema(
   {
     name: { type: String, default: "" },
     isGroup: { type: Boolean, default: false },
-    participants: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
+    participants: [
+      {
+        _id: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+        username: String,
+        avatar: String,
+        bio: String,
+        isOnline: Boolean,
+        status: {
+          text: String,
+          expiresAt: Date,
+        },
+        memberSince: Date,
+      },
+    ],
     messages: [messageSchema],
     admins: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
     avatar: { type: String, default: "" },
@@ -220,23 +233,25 @@ app.post("/api/auth/logout", authMiddleware, async (req, res) => {
 
 app.get("/api/users/me/friends", authMiddleware, async (req, res) => {
   try {
+    const userId = req.user.id;
+    const userObjectId = new mongoose.Types.ObjectId(userId);
+
     // Fetch user with friends populated
-    const user = await User.findById(req.user.id).populate(
+    const user = await User.findById(userId).populate(
       "friends",
       "username avatar bio isOnline status createdAt"
     );
 
-    const userObjectId = new mongoose.Types.ObjectId(req.user.id);
+    if (!user) return res.status(404).json({ message: "User not found" });
 
-    // Fetch chats where user is a participant
+    // Fetch chats where user is a participant (embedded _id match)
     const chats = await Chat.find({
-      participants: { $in: [userObjectId] },
+      participants: { $elemMatch: { _id: userObjectId } },
     })
-      .populate("participants", "username avatar isOnline bio")
       .select("participants messages isGroup name")
       .lean();
 
-    // Map friends data
+    // Format friends data
     const friendsData = user.friends.map((f) => ({
       _id: f._id,
       username: f.username,
@@ -247,13 +262,13 @@ app.get("/api/users/me/friends", authMiddleware, async (req, res) => {
       memberSince: f.createdAt,
     }));
 
-    // For chats, include only last 100 messages
+    // Format chats: include only last 100 messages sorted oldest → newest
     const formattedChats = chats.map((c) => ({
       _id: c._id,
       name: c.name,
       isGroup: c.isGroup,
       participants: c.participants,
-      messages: c.messages
+      messages: (c.messages || [])
         .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt))
         .slice(-100),
     }));
@@ -477,39 +492,73 @@ app.post("/api/notifications/mark-read", authMiddleware, async (req, res) => {
 
 // --- CHAT ROUTES ---
 // 1-to-1 chat
+// helper function to format participant data (like /me/friends)
+async function getUserParticipantData(userId) {
+  const user = await User.findById(userId).select(
+    "username avatar bio isOnline status createdAt"
+  );
+
+  if (!user) return null;
+
+  return {
+    _id: user._id,
+    username: user.username,
+    avatar: user.avatar,
+    bio: user.bio,
+    isOnline: user.isOnline,
+    status: user.status,
+    memberSince: user.createdAt,
+  };
+}
+
 app.post("/api/chats/:friendId", authMiddleware, async (req, res) => {
   try {
     const { friendId } = req.params;
-    const limit = 150; // set your desired message limit
+    const limit = 150;
 
-    // Find existing chat
+    // find existing chat by participant _id inside the embedded array
     let chat = await Chat.findOne({
-      participants: { $all: [req.user.id, friendId] },
+      $and: [
+        { participants: { $elemMatch: { _id: req.user.id } } },
+        { participants: { $elemMatch: { _id: friendId } } },
+      ],
     });
 
     if (chat) {
       const lastMessages = chat.messages
-        .sort((a, b) => a.createdAt - b.createdAt) // oldest first
+        .sort((a, b) => a.createdAt - b.createdAt)
         .slice(-limit);
 
-      // Send existing chat
+      console.log("chat aleardy exist");
+
       return res.json({
         message: "Chat room already exists",
         chatId: chat._id,
-        participants: chat.participants,
+        participants: chat.participants, // already embedded
         messages: lastMessages,
       });
     }
 
-    // Create new chat if not exists
+    // fetch both users with full data
+    const meData = await getUserParticipantData(req.user.id);
+    const friendData = await getUserParticipantData(friendId);
+
+    console.log(meData, friendData);
+
+    if (!meData || !friendData) {
+      return res.status(404).json({ message: "User not found" });
+    }
+
+    // create chat with embedded participants
     chat = new Chat({
-      participants: [req.user.id, friendId],
+      participants: [meData, friendData],
       isGroup: false,
       messages: [],
     });
     await chat.save();
 
-    // Respond with the newly created chat
+    console.log();
+
     res.json({
       message: "Chat room created",
       chatId: chat._id,
@@ -671,7 +720,6 @@ io.on("connection", (socket) => {
   socket.on("send_message", async (data) => {
     try {
       const { chatId, text, type, senderId } = data;
-
       // 1. Find chat
       const chat = await Chat.findById(chatId).populate("participants", "_id");
       if (!chat) {
